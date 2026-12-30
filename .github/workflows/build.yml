@@ -1,0 +1,242 @@
+name: Build SONIQ
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+    tags: ['v*', 'desktop-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  FLUTTER_VERSION: '3.47.9'
+  RETENTION_DAYS: 30
+
+jobs:
+  android:
+    name: Android ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Universal, type: release, abi: '' }
+          - { name: ARM64, type: release, abi: arm64-v8a }
+          - { name: Universal-Debug, type: debug, abi: '' }
+          - { name: ARM64-Debug, type: debug, abi: arm64-v8a }
+    env:
+      SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      ADDON_CLIENT_SECRET: ${{ secrets.ADDON_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check release signing
+        id: signing
+        run: |
+          ok=true
+          if [ "${{ matrix.type }}" = release ] && { [ -z "$SIGNING_KEY" ] || [ -z "$RELEASE_STORE_PASSWORD" ]; }; then
+            ok=false
+            msg="Release APK (${{ matrix.name }}) skipped: add the SIGNING_KEY and KEY_STORE_PASSWORD secrets."
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then echo "::error::$msg"; exit 1; fi
+            echo "::warning::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        if: steps.signing.outputs.ok == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.signing.outputs.ok == 'true'
+
+      - name: Build APK
+        if: steps.signing.outputs.ok == 'true'
+        run: |
+          task=assembleDebug
+          if [ "${{ matrix.type }}" = release ]; then task=assembleRelease; fi
+          args=()
+          if [ -n "${{ matrix.abi }}" ]; then args+=("-PtargetAbis=${{ matrix.abi }}"); fi
+          chmod +x gradlew
+          ./gradlew ":app:$task" "${args[@]}" --stacktrace
+
+      - name: Verify and name APK
+        if: steps.signing.outputs.ok == 'true'
+        run: |
+          apk="app/build/outputs/apk/${{ matrix.type }}/app-${{ matrix.type }}.apk"
+          libs=$(unzip -Z1 "$apk" | grep '^lib/' | cut -d/ -f2 | sort -u)
+          echo "ABIs in APK: $libs"
+          if [ -n "${{ matrix.abi }}" ] && [ "$libs" != "${{ matrix.abi }}" ]; then
+            echo "::error::Expected only ${{ matrix.abi }}"; exit 1
+          fi
+          mkdir -p dist
+          cp "$apk" "dist/SONIQ-Android-${{ matrix.name }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.ok == 'true'
+        with:
+          name: SONIQ-Android-${{ matrix.name }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build QuickJS library
+        run: |
+          cargo build --manifest-path native/quickjs_cipher/Cargo.toml --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build app
+        run: |
+          dart tool/obfuscate_secrets.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter pub get
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter build windows --release
+
+      - name: Bundle runtime files
+        run: |
+          $out = 'build/windows/x64/runner/Release'
+          Copy-Item native/quickjs_cipher/target/release/quickjs_cipher.dll $out -Force
+          Copy-Item LICENSE.txt $out
+          foreach ($n in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') {
+            Copy-Item "$env:SystemRoot\System32\$n" $out -Force
+          }
+
+      - name: Package installer and portable builds
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $ver = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').Matches[0].Groups[1].Value
+          & $iscc "/DMyAppVersion=$ver" "/DMyAppVersionNum=$ver.0" windows\installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $iscc "/DMyAppVersion=$ver" windows\portable.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist/setup, dist/portable | Out-Null
+          Move-Item build/windows/installer/SONIQ-Setup.exe "dist/setup/SONIQ-$ver-windows-setup.exe"
+          Move-Item "build/windows/installer/SONIQ-$ver-windows-portable.exe" dist/portable/
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "dist/portable/SONIQ-$ver-windows-portable.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SONIQ-Windows-Installer
+          path: desktop/dist/setup/*
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SONIQ-Windows-Portable
+          path: desktop/dist/portable/*
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config patchelf binutils file \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev libfuse2 \
+            libayatana-appindicator3-dev libasound2-dev libmpv-dev mpv \
+            libkeybinder-3.0-dev libwebkit2gtk-4.1-dev glib-networking \
+            libsecret-1-dev libjsoncpp-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Build app
+        run: |
+          dart tool/obfuscate_secrets.dart
+          flutter pub get
+          flutter build linux --release
+          echo "VERSION=$(sed -nE 's/^version: *([0-9.]+).*/\1/p' pubspec.yaml)" >> "$GITHUB_ENV"
+
+      # Must run before the libmpv relink below.
+      - name: Build AppImage
+        run: ./tool/build_appimage.sh
+
+      - name: Build DEB and RPM
+        run: |
+          # Ubuntu 22.04 links libmpv.so.1; current distros ship only .so.2.
+          for f in build/linux/x64/release/bundle/lib/libmedia_kit*.so; do
+            if grep -q 'NEEDED.*libmpv\.so\.1' <<< "$(objdump -p "$f")"; then
+              patchelf --replace-needed libmpv.so.1 libmpv.so.2 "$f"
+            fi
+          done
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz | tar -xz -C "$RUNNER_TEMP" nfpm
+          NFPM_ARCH=amd64 "$RUNNER_TEMP/nfpm" package -f linux/packaging/nfpm.yaml -p deb -t "SONIQ-${VERSION}-amd64.deb"
+          NFPM_ARCH=x86_64 "$RUNNER_TEMP/nfpm" package -f linux/packaging/nfpm.yaml -p rpm -t "SONIQ-${VERSION}-x86_64.rpm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SONIQ-Linux-AppImage
+          path: desktop/SONIQ-*.AppImage
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SONIQ-Linux-DEB
+          path: desktop/SONIQ-*.deb
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SONIQ-Linux-RPM
+          path: desktop/SONIQ-*.rpm
+          if-no-files-found: error
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+  release:
+    name: Publish GitHub release
+    needs: [android, windows, linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SONIQ-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "SONIQ $GITHUB_REF_NAME" --generate-notes

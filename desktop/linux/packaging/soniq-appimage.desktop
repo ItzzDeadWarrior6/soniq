@@ -1,0 +1,15 @@
+# SONIQ — AppImage desktop entry.
+# Same identity as soniq.desktop, but Exec is the bare binary name:
+# inside the AppImage the executable lives at $APPDIR/usr/bin and there
+# is no /opt/soniq (that absolute path belongs to the deb/rpm layout).
+# Used ONLY by the CI AppImage step; see .github/workflows/build.yml.
+[Desktop Entry]
+Name=SONIQ
+Comment=SONIQ desktop music player
+Exec=soniq  %u
+Icon=soniq
+Terminal=false
+Type=Application
+Categories=Audio;Music;AudioVideo;
+MimeType=x-scheme-handler/katmusic;
+StartupWMClass=com.soniq.app.desktop

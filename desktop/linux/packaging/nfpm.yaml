@@ -1,0 +1,45 @@
+# SONIQ Linux packages (deb + rpm), built with nFPM by .github/workflows/build.yml.
+name: soniq
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+section: sound
+priority: optional
+maintainer: SONIQ <https://soniq.vampiremart.store>
+description: SONIQ desktop music player.
+vendor: SONIQ
+homepage: https://soniq.vampiremart.store
+license: GPL-3.0
+
+contents:
+  - src: build/linux/x64/release/bundle
+    dst: /opt/soniq
+    type: tree
+  - src: /opt/soniq/soniq
+    dst: /usr/bin/soniq
+    type: symlink
+  # Named after the app id so docks match the window to this entry.
+  - src: linux/packaging/soniq.desktop
+    dst: /usr/share/applications/com.soniq.app.desktop.desktop
+  - src: linux/packaging/soniq.png
+    dst: /usr/share/icons/hicolor/512x512/apps/soniq.png
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0
+      - libwebkit2gtk-4.1-0
+      - libayatana-appindicator3-1 | libappindicator3-1
+      - libasound2
+      - libmpv2
+      - libkeybinder-3.0-0
+      - libsecret-1-0
+  rpm:
+    depends:
+      - gtk3
+      - webkit2gtk4.1
+      - libappindicator-gtk3
+      - alsa-lib
+      - mpv-libs
+      - keybinder3
+      - libsecret

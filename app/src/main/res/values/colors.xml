@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- hsl(0, 5%, 6%): the same formula PaletteBuilder uses for the md
+         background token, evaluated at the default hue so the splash screen
+         never flashes a mismatched color. -->
+    <color name="splash_background">#000000</color>
+
+    <!-- Adaptive-icon background: the logo sits on solid black. -->
+    <color name="ic_launcher_background">#000000</color>
+</resources>
